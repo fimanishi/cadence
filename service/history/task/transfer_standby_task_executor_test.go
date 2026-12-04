@@ -22,6 +22,7 @@ package task
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -1517,4 +1518,330 @@ func (s *transferStandbyTaskExecutorSuite) newTransferTaskFromInfo(
 	task persistence.Task,
 ) Task {
 	return NewHistoryTask(s.mockShard, task, QueueTypeStandbyTransfer, s.logger, nil, nil, nil, nil, nil)
+}
+
+func TestProcessCloseExecution_StandbyChildCompletionWait(t *testing.T) {
+	parentInfo := &types.ParentExecutionInfo{
+		DomainUUID:  constants.TestDomainID,
+		Domain:      constants.TestDomainName,
+		Execution:   &types.WorkflowExecution{WorkflowID: "parent-workflow-id", RunID: "parent-run-id"},
+		InitiatedID: 5,
+	}
+	tests := []struct {
+		name                 string
+		flagEnabled          bool
+		parent               *types.ParentExecutionInfo
+		continuedAsNew       bool
+		recordWorkflowClosed bool
+		// nil when the task does not read the parent
+		parentHistoryLength *int64
+		wantRedispatch      bool
+	}{
+		{
+			name:   "flag disabled",
+			parent: parentInfo,
+		},
+		{
+			name:        "run without parent",
+			flagEnabled: true,
+		},
+		{
+			name:           "run continued as new",
+			flagEnabled:    true,
+			parent:         parentInfo,
+			continuedAsNew: true,
+		},
+		{
+			name:                 "record workflow closed task",
+			flagEnabled:          true,
+			parent:               parentInfo,
+			recordWorkflowClosed: true,
+		},
+		{
+			name:                "parent has the completion",
+			flagEnabled:         true,
+			parent:              parentInfo,
+			parentHistoryLength: common.Int64Ptr(10),
+		},
+		{
+			name:                "parent waits for the completion",
+			flagEnabled:         true,
+			parent:              parentInfo,
+			parentHistoryLength: common.Int64Ptr(4),
+			wantRedispatch:      true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			testConfig := config.NewForTest()
+			testConfig.EnableStandbyChildCompletionWait = func(string) bool { return tc.flagEnabled }
+			mockShard := shard.NewTestContext(t, ctrl, &persistence.ShardInfo{RangeID: 1}, testConfig)
+			defer mockShard.Finish(t)
+			mockShard.SetEventsCache(events.NewCache(
+				mockShard.GetShardID(),
+				mockShard.GetHistoryManager(),
+				mockShard.GetConfig(),
+				mockShard.GetLogger(),
+				mockShard.GetMetricsClient(),
+				mockShard.GetDomainCache(),
+			))
+			mockShard.Resource.DomainCache.EXPECT().GetDomainByID(constants.TestDomainID).Return(constants.TestGlobalDomainEntry, nil).AnyTimes()
+			mockShard.Resource.DomainCache.EXPECT().GetDomainName(constants.TestDomainID).Return(constants.TestDomainName, nil).AnyTimes()
+			mockShard.Resource.DomainCache.EXPECT().GetDomain(constants.TestDomainName).Return(constants.TestGlobalDomainEntry, nil).AnyTimes()
+			mockShard.Resource.DomainCache.EXPECT().GetDomainID(constants.TestDomainName).Return(constants.TestDomainID, nil).AnyTimes()
+			mockShard.Resource.ActiveClusterMgr.EXPECT().GetActiveClusterInfoByWorkflow(gomock.Any(), constants.TestDomainID, gomock.Any(), gomock.Any()).Return(&types.ActiveClusterInfo{
+				ActiveClusterName: constants.TestGlobalDomainEntry.GetReplicationConfig().ActiveClusterName,
+				FailoverVersion:   constants.TestGlobalDomainEntry.GetFailoverVersion(),
+			}, nil).AnyTimes()
+
+			// the child closes on the standby cluster
+			version := constants.TestGlobalDomainEntry.GetFailoverVersion()
+			workflowExecution := types.WorkflowExecution{WorkflowID: constants.TestWorkflowID, RunID: constants.TestRunID}
+			mutableState := execution.NewMutableStateBuilderWithVersionHistoriesWithEventV2(
+				mockShard,
+				mockShard.GetLogger(),
+				version,
+				workflowExecution.GetRunID(),
+				constants.TestGlobalDomainEntry,
+			)
+			test.AddWorkflowExecutionStartedEventWithParent(mutableState, workflowExecution, "child-type", "child-tasklist", nil, 100, 10, tc.parent, "identity", nil)
+			di := test.AddDecisionTaskScheduledEvent(mutableState)
+			event := test.AddDecisionTaskStartedEvent(mutableState, di.ScheduleID, "child-tasklist", "identity")
+			di.StartedID = event.ID
+			event = test.AddDecisionTaskCompletedEvent(mutableState, di.ScheduleID, di.StartedID, nil, "identity")
+			closeEvent := test.AddCompleteWorkflowEvent(mutableState, event.ID, nil)
+			if tc.continuedAsNew {
+				mutableState.GetExecutionInfo().CloseStatus = persistence.WorkflowCloseStatusContinuedAsNew
+			}
+			persistenceMutableState, err := test.CreatePersistenceMutableState(t, mutableState, closeEvent.ID, closeEvent.Version)
+			require.NoError(t, err)
+
+			mockShard.Resource.ExecutionMgr.On("GetWorkflowExecution", mock.Anything, mock.Anything).Return(&persistence.GetWorkflowExecutionResponse{State: persistenceMutableState}, nil)
+			mockShard.Resource.VisibilityMgr.On("RecordWorkflowExecutionClosed", mock.Anything, mock.Anything).Return(nil).Once()
+			mockShard.Resource.ArchivalMetadata.On("GetVisibilityConfig").Return(archiver.NewDisabledArchvialConfig())
+			if tc.parentHistoryLength != nil {
+				mockShard.Resource.HistoryClient.EXPECT().
+					DescribeWorkflowExecution(gomock.Any(), &types.HistoryDescribeWorkflowExecutionRequest{
+						DomainUUID: constants.TestDomainID,
+						Request: &types.DescribeWorkflowExecutionRequest{
+							Domain:    constants.TestDomainName,
+							Execution: parentInfo.Execution,
+						},
+					}).
+					Return(&types.DescribeWorkflowExecutionResponse{
+						WorkflowExecutionInfo: &types.WorkflowExecutionInfo{HistoryLength: *tc.parentHistoryLength},
+					}, nil)
+			}
+
+			executor := NewTransferStandbyTaskExecutor(
+				mockShard,
+				warchiver.NewMockClient(ctrl),
+				execution.NewCache(mockShard),
+				ndc.NewMockHistoryResender(ctrl),
+				mockShard.GetLogger(),
+				cluster.TestAlternativeClusterName,
+				testConfig,
+				&mockDLQWriter{},
+			).(*transferStandbyTaskExecutor)
+			now := time.Now()
+			mockShard.SetCurrentTime(cluster.TestAlternativeClusterName, now)
+
+			workflowIdentifier := persistence.WorkflowIdentifier{
+				DomainID:   constants.TestDomainID,
+				WorkflowID: workflowExecution.GetWorkflowID(),
+				RunID:      workflowExecution.GetRunID(),
+			}
+			taskData := persistence.TaskData{
+				Version:             version,
+				VisibilityTimestamp: now,
+				TaskID:              int64(59),
+			}
+			var taskInfo persistence.Task = &persistence.CloseExecutionTask{WorkflowIdentifier: workflowIdentifier, TaskData: taskData}
+			if tc.recordWorkflowClosed {
+				taskInfo = &persistence.RecordWorkflowClosedTask{WorkflowIdentifier: workflowIdentifier, TaskData: taskData}
+			}
+
+			_, err = executor.Execute(NewHistoryTask(mockShard, taskInfo, QueueTypeStandbyTransfer, mockShard.GetLogger(), nil, nil, nil, nil, nil))
+			if tc.wantRedispatch {
+				require.True(t, isRedispatchErr(err), "got %v", err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestParentHasChildCompletion(t *testing.T) {
+	info := &childCompletionInfo{
+		parentDomainID:   constants.TestDomainID,
+		parentWorkflowID: "parent-workflow-id",
+		parentRunID:      "parent-run-id",
+		initiatedID:      5,
+		childWorkflowID:  "child-workflow-id",
+		childRunID:       "child-run-id",
+		childFirstRunID:  "child-first-run-id",
+	}
+	runningParent := func(historyLength int64, children ...*types.PendingChildExecutionInfo) *types.DescribeWorkflowExecutionResponse {
+		return &types.DescribeWorkflowExecutionResponse{
+			WorkflowExecutionInfo: &types.WorkflowExecutionInfo{HistoryLength: historyLength},
+			PendingChildren:       children,
+		}
+	}
+	pendingChild := func(initiatedID int64, workflowID, runID string) *types.PendingChildExecutionInfo {
+		return &types.PendingChildExecutionInfo{InitiatedID: initiatedID, WorkflowID: workflowID, RunID: runID}
+	}
+
+	tests := []struct {
+		name    string
+		resp    *types.DescribeWorkflowExecutionResponse
+		err     error
+		want    bool
+		wantErr bool
+	}{
+		{
+			name: "parent is not on this cluster yet",
+			err:  &types.EntityNotExistsError{},
+			want: false,
+		},
+		{
+			name:    "describe fails",
+			err:     &types.InternalServiceError{},
+			wantErr: true,
+		},
+		{
+			name: "parent is closed",
+			resp: &types.DescribeWorkflowExecutionResponse{
+				WorkflowExecutionInfo: &types.WorkflowExecutionInfo{
+					HistoryLength: 10,
+					CloseStatus:   types.WorkflowExecutionCloseStatusCompleted.Ptr(),
+				},
+			},
+			want: true,
+		},
+		{
+			name: "parent does not have the initiated event yet",
+			resp: runningParent(4),
+			want: false,
+		},
+		{
+			name: "parent does not have the started event yet",
+			resp: runningParent(5, pendingChild(5, "child-workflow-id", "")),
+			want: false,
+		},
+		{
+			name: "parent waits for this run",
+			resp: runningParent(8, pendingChild(5, "child-workflow-id", "child-run-id")),
+			want: false,
+		},
+		{
+			name: "parent waits for the chain of this run",
+			resp: runningParent(8, pendingChild(5, "child-workflow-id", "child-first-run-id")),
+			want: false,
+		},
+		{
+			name: "parent has the completion",
+			resp: runningParent(10),
+			want: true,
+		},
+		{
+			name: "pending child is another chain",
+			resp: runningParent(8, pendingChild(5, "child-workflow-id", "other-run-id")),
+			want: true,
+		},
+		{
+			name: "pending child has another workflow ID",
+			resp: runningParent(8, pendingChild(5, "other-workflow-id", "")),
+			want: true,
+		},
+		{
+			name: "pending child has another initiated ID",
+			resp: runningParent(8, pendingChild(6, "child-workflow-id", "")),
+			want: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockShard := shard.NewTestContext(t, ctrl, &persistence.ShardInfo{}, config.NewForTest())
+			mockShard.Resource.DomainCache.EXPECT().GetDomainName(constants.TestDomainID).Return(constants.TestDomainName, nil)
+			mockShard.Resource.HistoryClient.EXPECT().
+				DescribeWorkflowExecution(gomock.Any(), &types.HistoryDescribeWorkflowExecutionRequest{
+					DomainUUID: constants.TestDomainID,
+					Request: &types.DescribeWorkflowExecutionRequest{
+						Domain:    constants.TestDomainName,
+						Execution: &types.WorkflowExecution{WorkflowID: "parent-workflow-id", RunID: "parent-run-id"},
+					},
+				}).
+				Return(tc.resp, tc.err)
+			executor := &transferStandbyTaskExecutor{
+				transferTaskExecutorBase: &transferTaskExecutorBase{shard: mockShard},
+				historyClient:            mockShard.Resource.HistoryClient,
+			}
+
+			got, err := executor.parentHasChildCompletion(context.Background(), info)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestWaitForChildCompletion(t *testing.T) {
+	errPostAction := errors.New("post action")
+	tests := []struct {
+		name           string
+		postActionInfo interface{}
+		resp           *types.DescribeWorkflowExecutionResponse
+		describeErr    error
+		wantErr        error
+	}{
+		{
+			name: "no child completion to wait for",
+		},
+		{
+			name:           "parent has the completion",
+			postActionInfo: &childCompletionInfo{parentDomainID: constants.TestDomainID, initiatedID: 5},
+			resp: &types.DescribeWorkflowExecutionResponse{
+				WorkflowExecutionInfo: &types.WorkflowExecutionInfo{HistoryLength: 10},
+			},
+		},
+		{
+			name:           "parent waits for the completion",
+			postActionInfo: &childCompletionInfo{parentDomainID: constants.TestDomainID, initiatedID: 5},
+			resp: &types.DescribeWorkflowExecutionResponse{
+				WorkflowExecutionInfo: &types.WorkflowExecutionInfo{HistoryLength: 4},
+			},
+			wantErr: errPostAction,
+		},
+		{
+			name:           "describe fails",
+			postActionInfo: &childCompletionInfo{parentDomainID: constants.TestDomainID, initiatedID: 5},
+			describeErr:    &types.InternalServiceError{Message: "describe"},
+			wantErr:        &types.InternalServiceError{Message: "describe"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockShard := shard.NewTestContext(t, ctrl, &persistence.ShardInfo{}, config.NewForTest())
+			if tc.postActionInfo != nil {
+				mockShard.Resource.DomainCache.EXPECT().GetDomainName(constants.TestDomainID).Return(constants.TestDomainName, nil)
+				mockShard.Resource.HistoryClient.EXPECT().DescribeWorkflowExecution(gomock.Any(), gomock.Any()).Return(tc.resp, tc.describeErr)
+			}
+			executor := &transferStandbyTaskExecutor{
+				transferTaskExecutorBase: &transferTaskExecutorBase{shard: mockShard},
+				historyClient:            mockShard.Resource.HistoryClient,
+			}
+			postAction := executor.waitForChildCompletion(func(context.Context, persistence.Task, interface{}, log.Logger) error {
+				return errPostAction
+			})
+
+			err := postAction(context.Background(), &persistence.CloseExecutionTask{}, tc.postActionInfo, mockShard.GetLogger())
+			require.Equal(t, tc.wantErr, err)
+		})
+	}
 }

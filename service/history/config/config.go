@@ -361,6 +361,7 @@ type Config struct {
 	EnableDeterministicChildWorkflowRequestID dynamicproperties.BoolPropertyFnWithDomainFilter
 	EnableExistingChildWorkflowRunHandling    dynamicproperties.BoolPropertyFnWithDomainFilter
 	EnableChildWorkflowStaleBranchReplacement dynamicproperties.BoolPropertyFnWithDomainFilter
+	EnableStandbyChildCompletionWait          dynamicproperties.BoolPropertyFnWithDomainFilter
 
 	// Global ratelimiter
 	GlobalRatelimiterNewDataWeight  dynamicproperties.FloatPropertyFn
@@ -664,6 +665,7 @@ func New(dc *dynamicconfig.Collection, numberOfShards int, maxMessageSize int, i
 		EnableDeterministicChildWorkflowRequestID: dc.GetBoolPropertyFilteredByDomain(dynamicproperties.EnableDeterministicChildWorkflowRequestID),
 		EnableExistingChildWorkflowRunHandling:    dc.GetBoolPropertyFilteredByDomain(dynamicproperties.EnableExistingChildWorkflowRunHandling),
 		EnableChildWorkflowStaleBranchReplacement: dc.GetBoolPropertyFilteredByDomain(dynamicproperties.EnableChildWorkflowStaleBranchReplacement),
+		EnableStandbyChildCompletionWait:          dc.GetBoolPropertyFilteredByDomain(dynamicproperties.EnableStandbyChildCompletionWait),
 
 		GlobalRatelimiterNewDataWeight:  dc.GetFloat64Property(dynamicproperties.HistoryGlobalRatelimiterNewDataWeight),
 		GlobalRatelimiterUpdateInterval: dc.GetDurationProperty(dynamicproperties.GlobalRatelimiterUpdateInterval),
