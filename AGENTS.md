@@ -39,7 +39,8 @@ go test -race -run TestFoo ./path/to/pkg/...  # run a specific test
 - **Testing**:
   - Prefer table-tests; plain Go tests for trivially simple cases.
   - Do **not** write new suite-style tests (`testify/suite`) — legacy, maintain only.
-  - Do **not** use `github.com/stretchr/testify` mocks — use `github.com/uber-go/mock`.
+  - Use `github.com/stretchr/testify/require` and `github.com/stretchr/testify/assert` for assertions instead of manual `if ... { t.Fatalf(...) }` checks.
+  - Do **not** use `github.com/stretchr/testify/mock` (including mockery-generated mocks) for new mocks. Use gomock from `go.uber.org/mock` and generate mocks with `mockgen` via `make go-generate`.
   - All new tests should be either plain Go tests or table-tests.
   - Round-trip test all mappers: `ToX(FromX(item)) == item`. Fuzz-test mappers following the pattern in `common/types/mapper/proto/api_test.go` and `schedule_test.go`.
 
@@ -123,6 +124,8 @@ PRs must follow the template in `.github/pull_request_guidance.md`.
 PR titles must use Conventional Commits format: `<type>(<optional scope>): <description>`.
 Valid types are defined in `.github/workflows/semantic-pr.yml`.
 Example: `feat(history): add retry logic for shard takeover`.
+
+Sign off every commit for the DCO check (`.github/dco.yml`): use `git commit -s`.
 
 ## Development
 

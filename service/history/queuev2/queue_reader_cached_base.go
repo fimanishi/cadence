@@ -235,9 +235,8 @@ func (q *cachedQueueReaderBase) isRangeIDChanged() bool {
 	return q.isRangeIDChangedLocked()
 }
 
-// fallbackIfRangeIDChanged clears cache if rangeID changed by more than 1
-// (shard moved away and was re-acquired). A change of exactly 1 means the same
-// host reacquired the shard — cache remains valid.
+// fallbackIfRangeIDChanged clears cache if rangeID changed. Even a change of 1 can follow
+// a write with an unknown result, and a prefetch during that renew can miss the write's tasks.
 // Returns true if cache was cleared.
 func (q *cachedQueueReaderBase) fallbackIfRangeIDChanged() bool {
 	if !q.isRangeIDChanged() {
@@ -255,16 +254,6 @@ func (q *cachedQueueReaderBase) fallbackIfRangeIDChanged() bool {
 	prevRangeID := q.lastRangeID
 	q.lastRangeID = newRangeID
 
-	if newRangeID == prevRangeID+1 {
-		// Same host reacquired the shard. Cache still valid.
-		q.logger.Info("rangeID changed on same host, cache not cleared",
-			tag.Dynamic("previousRangeID", prevRangeID),
-			tag.Dynamic("newRangeID", newRangeID),
-		)
-		return false
-	}
-
-	// rangeID changed by more than 1: possible stale cache.
 	q.logger.Info("rangeID changed, clearing cache",
 		tag.Dynamic("previousRangeID", prevRangeID),
 		tag.Dynamic("newRangeID", newRangeID),
@@ -533,15 +522,21 @@ func capShadowMismatchSlice[T any](s []T) []T {
 
 // shadowMismatchTaskInfo holds identifying information about a task mismatch for logging purposes.
 type shadowMismatchTaskInfo struct {
-	TaskKey persistence.HistoryTaskKey `json:"taskKey"`
-	RunID   string                     `json:"runID"`
+	TaskKey    persistence.HistoryTaskKey `json:"taskKey"`
+	DomainID   string                     `json:"domainID"`
+	WorkflowID string                     `json:"workflowID"`
+	RunID      string                     `json:"runID"`
+	TaskType   int                        `json:"taskType"`
 }
 
 // toShadowMismatchTaskInfo extracts the identifying information from a persistence.Task for logging mismatches.
 func toShadowMismatchTaskInfo(t persistence.Task) shadowMismatchTaskInfo {
 	return shadowMismatchTaskInfo{
-		TaskKey: t.GetTaskKey(),
-		RunID:   t.GetRunID(),
+		TaskKey:    t.GetTaskKey(),
+		DomainID:   t.GetDomainID(),
+		WorkflowID: t.GetWorkflowID(),
+		RunID:      t.GetRunID(),
+		TaskType:   t.GetTaskType(),
 	}
 }
 

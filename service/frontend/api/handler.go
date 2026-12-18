@@ -1979,6 +1979,10 @@ func (wh *WorkflowHandler) GetWorkflowExecutionHistory(
 			token.FirstEventID = token.NextEventID
 			token.NextEventID = nextEventID
 			token.IsWorkflowRunning = isWorkflowRunning
+		} else if err := wh.checkNextPageTokenBranch(ctx, domainID, execution, token.BranchToken); err != nil {
+			// The history service did not give the branch token for this page, so the branch token
+			// of the client is checked before it is read.
+			return nil, err
 		}
 	} else {
 		if !isCloseEventOnly {
@@ -3302,7 +3306,7 @@ func (wh *WorkflowHandler) emitWorkflowQueryAgeDays(domainName string, events []
 	}
 
 	lastEvent := events[len(events)-1]
-	if !isWorkflowCloseEvent(lastEvent) || lastEvent.Timestamp == nil {
+	if !lastEvent.IsWorkflowCloseEvent() || lastEvent.Timestamp == nil {
 		return
 	}
 
@@ -3340,20 +3344,6 @@ func eventTypeToCloseStatus(eventType types.EventType) types.WorkflowExecutionCl
 		return types.WorkflowExecutionCloseStatusContinuedAsNew
 	default:
 		return types.WorkflowExecutionCloseStatusFailed
-	}
-}
-
-func isWorkflowCloseEvent(event *types.HistoryEvent) bool {
-	switch event.GetEventType() {
-	case types.EventTypeWorkflowExecutionCompleted,
-		types.EventTypeWorkflowExecutionFailed,
-		types.EventTypeWorkflowExecutionTimedOut,
-		types.EventTypeWorkflowExecutionCanceled,
-		types.EventTypeWorkflowExecutionTerminated,
-		types.EventTypeWorkflowExecutionContinuedAsNew:
-		return true
-	default:
-		return false
 	}
 }
 

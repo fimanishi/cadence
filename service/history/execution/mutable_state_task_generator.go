@@ -23,6 +23,7 @@
 package execution
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"math/rand"
@@ -137,6 +138,14 @@ func (r *mutableStateTaskGeneratorImpl) GenerateWorkflowStartTasks(
 	executionInfo := r.mutableState.GetExecutionInfo()
 	startVersion := startEvent.Version
 
+	// the workflow timeout of an imported run starts when the import starts, so that the run does not time out
+	// at once when its history is old
+	if importTimestamp := attr.GetImportTimestamp(); importTimestamp > 0 {
+		if importTime := time.Unix(0, importTimestamp); importTime.After(startTime) {
+			startTime = importTime
+		}
+	}
+
 	workflowTimeoutDuration := time.Duration(executionInfo.WorkflowTimeout) * time.Second
 	workflowTimeoutTimestamp := startTime.Add(workflowTimeoutDuration + firstDecisionDelayDuration)
 	// ensure that the first attempt does not time out early based on retry policy timeout
@@ -167,24 +176,60 @@ func (r *mutableStateTaskGeneratorImpl) GenerateWorkflowCloseTasks(
 
 	executionInfo := r.mutableState.GetExecutionInfo()
 	taskList := executionInfo.TaskList
-	r.mutableState.AddTransferTasks(&persistence.CloseExecutionTask{
-		WorkflowIdentifier: persistence.WorkflowIdentifier{
-			DomainID:   executionInfo.DomainID,
-			WorkflowID: executionInfo.WorkflowID,
-			RunID:      executionInfo.RunID,
-		},
-		TaskData: persistence.TaskData{
-			// TaskID and VisibilityTimestamp are set by shard context
-			Version: closeEvent.Version,
-		},
-		TaskList: taskList,
-	})
+	workflowIdentifier := persistence.WorkflowIdentifier{
+		DomainID:   executionInfo.DomainID,
+		WorkflowID: executionInfo.WorkflowID,
+		RunID:      executionInfo.RunID,
+	}
+	category := r.visibilityRecordTaskCategory()
 
-	// Release every hold the run still has. A hold still waiting is released too, since Matching
-	// may have granted it a token History never recorded.
-	for initiatedEventID := range r.mutableState.GetPendingSemaphoreInfos() {
-		if err := r.GenerateReleaseSemaphoreTasks(initiatedEventID); err != nil {
-			return err
+	importHasCloseEvent, err := r.importHasCloseEvent(executionInfo, closeEvent)
+	if err != nil {
+		return err
+	}
+	if importHasCloseEvent {
+		// The parent, the children and the semaphore holds belong to the original run of the workflow, so the
+		// imported run only records the close in visibility.
+		r.addVisibilityRecordTask(&persistence.RecordWorkflowClosedTask{
+			WorkflowIdentifier: workflowIdentifier,
+			TaskData: persistence.TaskData{
+				// TaskID and VisibilityTimestamp are set by shard context
+				Version: closeEvent.Version,
+			},
+			TaskList:     taskList,
+			TaskCategory: category,
+		})
+	} else {
+		// the close execution task still replies to the parent and applies the parent close policy.
+		// When the visibility queue records the workflow close, the close execution task skips it.
+		skipVisibility := category == persistence.HistoryTaskCategoryVisibility
+		if skipVisibility {
+			r.addVisibilityRecordTask(&persistence.RecordWorkflowClosedTask{
+				WorkflowIdentifier: workflowIdentifier,
+				TaskData: persistence.TaskData{
+					// TaskID and VisibilityTimestamp are set by shard context
+					Version: closeEvent.Version,
+				},
+				TaskList:     taskList,
+				TaskCategory: category,
+			})
+		}
+		r.mutableState.AddTransferTasks(&persistence.CloseExecutionTask{
+			WorkflowIdentifier: workflowIdentifier,
+			TaskData: persistence.TaskData{
+				// TaskID and VisibilityTimestamp are set by shard context
+				Version: closeEvent.Version,
+			},
+			TaskList:       taskList,
+			SkipVisibility: skipVisibility,
+		})
+
+		// Release every hold the run still has. A hold still waiting is released too, since Matching
+		// may have granted it a token History never recorded.
+		for initiatedEventID := range r.mutableState.GetPendingSemaphoreInfos() {
+			if err := r.GenerateReleaseSemaphoreTasks(initiatedEventID); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -199,7 +244,12 @@ func (r *mutableStateTaskGeneratorImpl) GenerateWorkflowCloseTasks(
 		return err
 	}
 
+	// the retention of an imported run starts when the import starts, so that the run is not deleted at once
+	// when its history is old
 	closeTimestamp := time.Unix(0, closeEvent.GetTimestamp())
+	if executionInfo.ImportTimestamp.After(closeTimestamp) {
+		closeTimestamp = executionInfo.ImportTimestamp
+	}
 	retentionDuration := (time.Duration(retentionInDays) * time.Hour * 24)
 	if workflowDeletionTaskJitterRange > 1 {
 		retentionDuration += time.Duration(rand.Intn(workflowDeletionTaskJitterRange*60)) * time.Second
@@ -226,6 +276,22 @@ func (r *mutableStateTaskGeneratorImpl) GenerateWorkflowCloseTasks(
 	})
 
 	return nil
+}
+
+// importHasCloseEvent returns true when the run is an imported run and the import has the close event
+func (r *mutableStateTaskGeneratorImpl) importHasCloseEvent(
+	executionInfo *persistence.WorkflowExecutionInfo,
+	closeEvent *types.HistoryEvent,
+) (bool, error) {
+	// only an imported run has the import source, so other runs do not load the start event
+	if executionInfo.ImportSourceExecution == nil {
+		return false, nil
+	}
+	startEvent, err := r.mutableState.GetStartEvent(context.Background())
+	if err != nil {
+		return false, err
+	}
+	return ImportHasCloseEvent(startEvent, closeEvent, executionInfo.RunID), nil
 }
 
 func (r *mutableStateTaskGeneratorImpl) GenerateDelayedDecisionTasks(
@@ -284,7 +350,7 @@ func (r *mutableStateTaskGeneratorImpl) GenerateRecordWorkflowStartedTasks(
 	startVersion := startEvent.Version
 
 	executionInfo := r.mutableState.GetExecutionInfo()
-	r.mutableState.AddTransferTasks(&persistence.RecordWorkflowStartedTask{
+	task := &persistence.RecordWorkflowStartedTask{
 		WorkflowIdentifier: persistence.WorkflowIdentifier{
 			DomainID:   executionInfo.DomainID,
 			WorkflowID: executionInfo.WorkflowID,
@@ -294,8 +360,10 @@ func (r *mutableStateTaskGeneratorImpl) GenerateRecordWorkflowStartedTasks(
 			// TaskID and VisibilityTimestamp are set by shard context
 			Version: startVersion,
 		},
-		TaskList: executionInfo.TaskList,
-	})
+		TaskList:     executionInfo.TaskList,
+		TaskCategory: r.visibilityRecordTaskCategory(),
+	}
+	r.addVisibilityRecordTask(task)
 
 	return nil
 }
@@ -722,7 +790,7 @@ func (r *mutableStateTaskGeneratorImpl) GenerateWorkflowSearchAttrTasks() error 
 	currentVersion := r.mutableState.GetCurrentVersion()
 
 	executionInfo := r.mutableState.GetExecutionInfo()
-	r.mutableState.AddTransferTasks(&persistence.UpsertWorkflowSearchAttributesTask{
+	task := &persistence.UpsertWorkflowSearchAttributesTask{
 		WorkflowIdentifier: persistence.WorkflowIdentifier{
 			DomainID:   executionInfo.DomainID,
 			WorkflowID: executionInfo.WorkflowID,
@@ -732,8 +800,10 @@ func (r *mutableStateTaskGeneratorImpl) GenerateWorkflowSearchAttrTasks() error 
 			// TaskID and VisibilityTimestamp are set by shard context
 			Version: currentVersion, // task processing does not check this version
 		},
-		TaskList: executionInfo.TaskList,
-	})
+		TaskList:     executionInfo.TaskList,
+		TaskCategory: r.visibilityRecordTaskCategory(),
+	}
+	r.addVisibilityRecordTask(task)
 
 	return nil
 }
@@ -808,6 +878,25 @@ func (r *mutableStateTaskGeneratorImpl) validateChildWorkflowParameters(msbDomai
 		}
 	}
 	return nil
+}
+
+// visibilityRecordTaskCategory returns the category of a task that records the workflow in visibility.
+// It is the visibility queue when visibility tasks are generated, otherwise unset, which means the transfer queue.
+func (r *mutableStateTaskGeneratorImpl) visibilityRecordTaskCategory() persistence.HistoryTaskCategory {
+	if r.mutableState.ShouldGenerateVisibilityTasks() {
+		return persistence.HistoryTaskCategoryVisibility
+	}
+	return persistence.HistoryTaskCategory{}
+}
+
+// addVisibilityRecordTask adds a task that records the workflow in visibility to the queue of the task's category,
+// so the category the task reports always matches the queue it is written to
+func (r *mutableStateTaskGeneratorImpl) addVisibilityRecordTask(task persistence.Task) {
+	if task.GetTaskCategory() == persistence.HistoryTaskCategoryVisibility {
+		r.mutableState.AddVisibilityTasks(task)
+		return
+	}
+	r.mutableState.AddTransferTasks(task)
 }
 
 func getNextDecisionTimeout(attempt int64, defaultStartToCloseTimeout time.Duration) time.Duration {

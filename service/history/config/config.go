@@ -191,6 +191,7 @@ type Config struct {
 
 	// VisibilityQueueProcessor settings
 	EnableVisibilityQueue                                 dynamicproperties.BoolPropertyFnWithShardIDFilter
+	EnableVisibilityTaskGeneration                        dynamicproperties.BoolPropertyFnWithDomainFilter
 	VisibilityTaskBatchSize                               dynamicproperties.IntPropertyFn
 	VisibilityTaskDeleteBatchSize                         dynamicproperties.IntPropertyFn
 	VisibilityProcessorMaxPollRPS                         dynamicproperties.IntPropertyFn
@@ -372,6 +373,7 @@ type Config struct {
 	EnableDeterministicChildWorkflowRequestID dynamicproperties.BoolPropertyFnWithDomainFilter
 	EnableExistingChildWorkflowRunHandling    dynamicproperties.BoolPropertyFnWithDomainFilter
 	EnableChildWorkflowStaleBranchReplacement dynamicproperties.BoolPropertyFnWithDomainFilter
+	EnableStandbyChildCompletionWait          dynamicproperties.BoolPropertyFnWithDomainFilter
 
 	// Global ratelimiter
 	GlobalRatelimiterNewDataWeight  dynamicproperties.FloatPropertyFn
@@ -545,6 +547,7 @@ func New(dc *dynamicconfig.Collection, numberOfShards int, maxMessageSize int, i
 		TransferProcessorCachedQueueReaderShadowSampleInterval: dc.GetDurationProperty(dynamicproperties.TransferProcessorCachedQueueReaderShadowSampleInterval),
 
 		EnableVisibilityQueue:                                 dc.GetBoolPropertyFilteredByShardID(dynamicproperties.EnableVisibilityQueue),
+		EnableVisibilityTaskGeneration:                        dc.GetBoolPropertyFilteredByDomain(dynamicproperties.EnableVisibilityTaskGeneration),
 		VisibilityTaskBatchSize:                               dc.GetIntProperty(dynamicproperties.VisibilityTaskBatchSize),
 		VisibilityTaskDeleteBatchSize:                         dc.GetIntProperty(dynamicproperties.VisibilityTaskDeleteBatchSize),
 		VisibilityProcessorMaxPollRPS:                         dc.GetIntProperty(dynamicproperties.VisibilityProcessorMaxPollRPS),
@@ -685,6 +688,7 @@ func New(dc *dynamicconfig.Collection, numberOfShards int, maxMessageSize int, i
 		EnableDeterministicChildWorkflowRequestID: dc.GetBoolPropertyFilteredByDomain(dynamicproperties.EnableDeterministicChildWorkflowRequestID),
 		EnableExistingChildWorkflowRunHandling:    dc.GetBoolPropertyFilteredByDomain(dynamicproperties.EnableExistingChildWorkflowRunHandling),
 		EnableChildWorkflowStaleBranchReplacement: dc.GetBoolPropertyFilteredByDomain(dynamicproperties.EnableChildWorkflowStaleBranchReplacement),
+		EnableStandbyChildCompletionWait:          dc.GetBoolPropertyFilteredByDomain(dynamicproperties.EnableStandbyChildCompletionWait),
 
 		GlobalRatelimiterNewDataWeight:  dc.GetFloat64Property(dynamicproperties.HistoryGlobalRatelimiterNewDataWeight),
 		GlobalRatelimiterUpdateInterval: dc.GetDurationProperty(dynamicproperties.GlobalRatelimiterUpdateInterval),

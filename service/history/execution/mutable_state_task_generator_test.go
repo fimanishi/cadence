@@ -106,6 +106,7 @@ func (s *mutableStateTaskGeneratorSuite) TestGenerateWorkflowCloseTasks_Jittered
 		var transferTasks []persistence.Task
 		var timerTasks []persistence.Task
 		mockMutableState.EXPECT().GetDomainEntry().Return(domainEntry).AnyTimes()
+		mockMutableState.EXPECT().ShouldGenerateVisibilityTasks().Return(false).AnyTimes()
 		mockMutableState.EXPECT().AddTransferTasks(gomock.Any()).Do(func(tasks ...persistence.Task) {
 			transferTasks = append(transferTasks, tasks...)
 		}).AnyTimes()
@@ -163,6 +164,7 @@ func (s *mutableStateTaskGeneratorSuite) TestGenerateWorkflowCloseTasks() {
 		var transferTasks []persistence.Task
 		var timerTasks []persistence.Task
 		mockMutableState.EXPECT().GetDomainEntry().Return(domainEntry).AnyTimes()
+		mockMutableState.EXPECT().ShouldGenerateVisibilityTasks().Return(false).AnyTimes()
 		mockMutableState.EXPECT().AddTransferTasks(gomock.Any()).Do(func(tasks ...persistence.Task) {
 			transferTasks = append(transferTasks, tasks...)
 		}).AnyTimes()
@@ -216,6 +218,7 @@ func (s *mutableStateTaskGeneratorSuite) TestGenerateWorkflowCloseTasks_NotActiv
 	)
 
 	s.mockDomainCache.EXPECT().GetDomainByID("some-domain-id").Return(domainEntry, nil).Times(1)
+	s.mockMutableState.EXPECT().ShouldGenerateVisibilityTasks().Return(false).Times(1)
 
 	var transferTasks []persistence.Task
 	transferTasks = append(transferTasks, &persistence.CloseExecutionTask{
@@ -546,6 +549,7 @@ func (s *mutableStateTaskGeneratorSuite) TestGenerateRecordWorkflowStartedTasks(
 		RunID:      "rid",
 		TaskList:   "task-list",
 	}).Times(1)
+	s.mockMutableState.EXPECT().ShouldGenerateVisibilityTasks().Return(false).Times(1)
 	s.mockMutableState.EXPECT().AddTransferTasks(&persistence.RecordWorkflowStartedTask{
 		WorkflowIdentifier: persistence.WorkflowIdentifier{
 			DomainID:   "domain-id",
@@ -1310,6 +1314,7 @@ func (s *mutableStateTaskGeneratorSuite) TestGenerateWorkflowSearchAttrTasks() {
 		TaskList:   "task-list",
 	}).Times(1)
 	s.mockMutableState.EXPECT().GetCurrentVersion().Return(version).Times(1)
+	s.mockMutableState.EXPECT().ShouldGenerateVisibilityTasks().Return(false).Times(1)
 	s.mockMutableState.EXPECT().AddTransferTasks(&persistence.UpsertWorkflowSearchAttributesTask{
 		WorkflowIdentifier: persistence.WorkflowIdentifier{
 			DomainID:   "domain-id",
@@ -1852,6 +1857,298 @@ func TestGenerateReleaseSemaphoreTasks(t *testing.T) {
 
 			err := taskGenerator.GenerateReleaseSemaphoreTasks(5)
 			assert.Equal(t, tc.wantErr, err)
+		})
+	}
+}
+
+func TestGenerateVisibilityRecordTasks(t *testing.T) {
+	executionInfo := &persistence.WorkflowExecutionInfo{
+		DomainID:   constants.TestDomainID,
+		WorkflowID: constants.TestWorkflowID,
+		RunID:      constants.TestRunID,
+		TaskList:   "task-list",
+	}
+	workflowIdentifier := persistence.WorkflowIdentifier{
+		DomainID:   constants.TestDomainID,
+		WorkflowID: constants.TestWorkflowID,
+		RunID:      constants.TestRunID,
+	}
+	version := int64(123)
+	closeEvent := &types.HistoryEvent{
+		Version:   version,
+		Timestamp: common.Ptr(time.Unix(1719224698, 0).UnixNano()),
+	}
+
+	tests := map[string]struct {
+		generateVisibilityTasks bool
+		generateFn              func(MutableStateTaskGenerator) error
+		wantTransferTasks       []persistence.Task
+		wantVisibilityTasks     []persistence.Task
+	}{
+		"record started, visibility tasks disabled": {
+			generateFn: func(g MutableStateTaskGenerator) error {
+				return g.GenerateRecordWorkflowStartedTasks(&types.HistoryEvent{Version: version})
+			},
+			wantTransferTasks: []persistence.Task{&persistence.RecordWorkflowStartedTask{
+				WorkflowIdentifier: workflowIdentifier,
+				TaskData:           persistence.TaskData{Version: version},
+				TaskList:           "task-list",
+			}},
+		},
+		"record started, visibility tasks enabled": {
+			generateVisibilityTasks: true,
+			generateFn: func(g MutableStateTaskGenerator) error {
+				return g.GenerateRecordWorkflowStartedTasks(&types.HistoryEvent{Version: version})
+			},
+			wantVisibilityTasks: []persistence.Task{&persistence.RecordWorkflowStartedTask{
+				WorkflowIdentifier: workflowIdentifier,
+				TaskData:           persistence.TaskData{Version: version},
+				TaskList:           "task-list",
+				TaskCategory:       persistence.HistoryTaskCategoryVisibility,
+			}},
+		},
+		"upsert search attributes, visibility tasks disabled": {
+			generateFn: func(g MutableStateTaskGenerator) error {
+				return g.GenerateWorkflowSearchAttrTasks()
+			},
+			wantTransferTasks: []persistence.Task{&persistence.UpsertWorkflowSearchAttributesTask{
+				WorkflowIdentifier: workflowIdentifier,
+				TaskData:           persistence.TaskData{Version: version},
+				TaskList:           "task-list",
+			}},
+		},
+		"upsert search attributes, visibility tasks enabled": {
+			generateVisibilityTasks: true,
+			generateFn: func(g MutableStateTaskGenerator) error {
+				return g.GenerateWorkflowSearchAttrTasks()
+			},
+			wantVisibilityTasks: []persistence.Task{&persistence.UpsertWorkflowSearchAttributesTask{
+				WorkflowIdentifier: workflowIdentifier,
+				TaskData:           persistence.TaskData{Version: version},
+				TaskList:           "task-list",
+				TaskCategory:       persistence.HistoryTaskCategoryVisibility,
+			}},
+		},
+		"close, visibility tasks disabled": {
+			generateFn: func(g MutableStateTaskGenerator) error {
+				return g.GenerateWorkflowCloseTasks(closeEvent, 1)
+			},
+			wantTransferTasks: []persistence.Task{&persistence.CloseExecutionTask{
+				WorkflowIdentifier: workflowIdentifier,
+				TaskData:           persistence.TaskData{Version: version},
+				TaskList:           "task-list",
+			}},
+		},
+		"close, visibility tasks enabled": {
+			generateVisibilityTasks: true,
+			generateFn: func(g MutableStateTaskGenerator) error {
+				return g.GenerateWorkflowCloseTasks(closeEvent, 1)
+			},
+			// the visibility queue records the close, and the close execution task still replies to the parent
+			wantTransferTasks: []persistence.Task{&persistence.CloseExecutionTask{
+				WorkflowIdentifier: workflowIdentifier,
+				TaskData:           persistence.TaskData{Version: version},
+				TaskList:           "task-list",
+				SkipVisibility:     true,
+			}},
+			wantVisibilityTasks: []persistence.Task{&persistence.RecordWorkflowClosedTask{
+				WorkflowIdentifier: workflowIdentifier,
+				TaskData:           persistence.TaskData{Version: version},
+				TaskList:           "task-list",
+				TaskCategory:       persistence.HistoryTaskCategoryVisibility,
+			}},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockMutableState := NewMockMutableState(ctrl)
+			mockDomainCache := cache.NewMockDomainCache(ctrl)
+			mockMutableState.EXPECT().GetExecutionInfo().Return(executionInfo).AnyTimes()
+			mockMutableState.EXPECT().GetCurrentVersion().Return(version).AnyTimes()
+			mockMutableState.EXPECT().GetPendingSemaphoreInfos().Return(nil).AnyTimes()
+			mockMutableState.EXPECT().AddTimerTasks(gomock.Any()).AnyTimes()
+			mockDomainCache.EXPECT().GetDomainByID(constants.TestDomainID).Return(constants.TestLocalDomainEntry, nil).AnyTimes()
+			mockMutableState.EXPECT().ShouldGenerateVisibilityTasks().Return(tc.generateVisibilityTasks).Times(1)
+			var transferTasks, visibilityTasks []persistence.Task
+			mockMutableState.EXPECT().AddTransferTasks(gomock.Any()).Do(func(tasks ...persistence.Task) {
+				transferTasks = append(transferTasks, tasks...)
+			}).AnyTimes()
+			mockMutableState.EXPECT().AddVisibilityTasks(gomock.Any()).Do(func(tasks ...persistence.Task) {
+				visibilityTasks = append(visibilityTasks, tasks...)
+			}).AnyTimes()
+
+			taskGenerator := NewMutableStateTaskGenerator(log.NewNoop(), constants.TestClusterMetadata, mockDomainCache, mockMutableState)
+			require.NoError(t, tc.generateFn(taskGenerator))
+			assert.Equal(t, tc.wantTransferTasks, transferTasks)
+			assert.Equal(t, tc.wantVisibilityTasks, visibilityTasks)
+		})
+	}
+}
+
+func TestGenerateWorkflowStartTasks_Import(t *testing.T) {
+	startTime := time.Unix(1000, 0)
+	tests := map[string]struct {
+		importTimestamp *int64
+		wantTimeout     time.Time
+	}{
+		"Valid: import after the start uses the import time": {
+			importTimestamp: common.Int64Ptr(time.Unix(5000, 0).UnixNano()),
+			wantTimeout:     time.Unix(5100, 0),
+		},
+		"Valid: import before the start uses the start time": {
+			importTimestamp: common.Int64Ptr(time.Unix(500, 0).UnixNano()),
+			wantTimeout:     time.Unix(1100, 0),
+		},
+		"Valid: run that is not imported uses the start time": {
+			wantTimeout: time.Unix(1100, 0),
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mutableState := NewMockMutableState(ctrl)
+			taskGenerator := NewMutableStateTaskGenerator(log.NewNoop(), constants.TestClusterMetadata, cache.NewMockDomainCache(ctrl), mutableState)
+			mutableState.EXPECT().GetExecutionInfo().Return(&persistence.WorkflowExecutionInfo{
+				DomainID:        "domain-id",
+				WorkflowID:      "workflow-id",
+				RunID:           "run-id",
+				TaskList:        "task-list",
+				WorkflowTimeout: 100,
+			}).AnyTimes()
+			mutableState.EXPECT().AddTimerTasks(&persistence.WorkflowTimeoutTask{
+				WorkflowIdentifier: persistence.WorkflowIdentifier{DomainID: "domain-id", WorkflowID: "workflow-id", RunID: "run-id"},
+				TaskData:           persistence.TaskData{VisibilityTimestamp: tc.wantTimeout, Version: 1},
+				TaskList:           "task-list",
+			})
+
+			err := taskGenerator.GenerateWorkflowStartTasks(startTime, &types.HistoryEvent{
+				ID:      1,
+				Version: 1,
+				WorkflowExecutionStartedEventAttributes: &types.WorkflowExecutionStartedEventAttributes{
+					ImportTimestamp: tc.importTimestamp,
+				},
+			})
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestGenerateWorkflowCloseTasks_Import(t *testing.T) {
+	importTime := time.Unix(5000, 0)
+	retention := 24 * time.Hour
+	importedStartEvent := &types.HistoryEvent{
+		ID: 1,
+		WorkflowExecutionStartedEventAttributes: &types.WorkflowExecutionStartedEventAttributes{
+			ImportSourceExecution:  &types.WorkflowExecution{WorkflowID: "source-workflow-id", RunID: "source-run-id"},
+			ImportLastEventID:      common.Int64Ptr(10),
+			OriginalExecutionRunID: "run-id",
+		},
+	}
+	identifier := persistence.WorkflowIdentifier{DomainID: "domain-id", WorkflowID: "workflow-id", RunID: "run-id"}
+
+	tests := map[string]struct {
+		imported                bool
+		generateVisibilityTasks bool
+		closeEvent              *types.HistoryEvent
+		wantClosedRecord        bool
+		wantDeletion            time.Time
+	}{
+		"Valid: import with the close event records the close and keeps the retention from the import": {
+			imported:         true,
+			closeEvent:       &types.HistoryEvent{ID: 10, Version: 1, Timestamp: common.Int64Ptr(time.Unix(1000, 0).UnixNano())},
+			wantClosedRecord: true,
+			wantDeletion:     importTime.Add(retention),
+		},
+		"Valid: import with the close event records the close in the visibility queue": {
+			imported:                true,
+			generateVisibilityTasks: true,
+			closeEvent:              &types.HistoryEvent{ID: 10, Version: 1, Timestamp: common.Int64Ptr(time.Unix(1000, 0).UnixNano())},
+			wantClosedRecord:        true,
+			wantDeletion:            importTime.Add(retention),
+		},
+		"Valid: aborted import records the close": {
+			imported: true,
+			closeEvent: &types.HistoryEvent{
+				ID:        7,
+				Version:   1,
+				Timestamp: common.Int64Ptr(time.Unix(6000, 0).UnixNano()),
+				EventType: types.EventTypeWorkflowExecutionTerminated.Ptr(),
+				WorkflowExecutionTerminatedEventAttributes: &types.WorkflowExecutionTerminatedEventAttributes{
+					Reason:   ImportAbortedReason,
+					Identity: ImportIdentity,
+				},
+			},
+			wantClosedRecord: true,
+			wantDeletion:     time.Unix(6000, 0).Add(retention),
+		},
+		"Valid: imported run closed after the import closes the execution": {
+			imported:     true,
+			closeEvent:   &types.HistoryEvent{ID: 11, Version: 1, Timestamp: common.Int64Ptr(time.Unix(6000, 0).UnixNano())},
+			wantDeletion: time.Unix(6000, 0).Add(retention),
+		},
+		"Valid: run that is not imported closes the execution": {
+			closeEvent:   &types.HistoryEvent{ID: 10, Version: 1, Timestamp: common.Int64Ptr(time.Unix(1000, 0).UnixNano())},
+			wantDeletion: time.Unix(1000, 0).Add(retention),
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mutableState := NewMockMutableState(ctrl)
+			domainCache := cache.NewMockDomainCache(ctrl)
+			taskGenerator := NewMutableStateTaskGenerator(log.NewNoop(), constants.TestClusterMetadata, domainCache, mutableState)
+			executionInfo := &persistence.WorkflowExecutionInfo{
+				DomainID:   "domain-id",
+				WorkflowID: "workflow-id",
+				RunID:      "run-id",
+				TaskList:   "task-list",
+			}
+			if tc.imported {
+				executionInfo.ImportSourceExecution = importedStartEvent.WorkflowExecutionStartedEventAttributes.ImportSourceExecution
+				executionInfo.ImportTimestamp = importTime
+				mutableState.EXPECT().GetStartEvent(gomock.Any()).Return(importedStartEvent, nil)
+			}
+			mutableState.EXPECT().GetExecutionInfo().Return(executionInfo).AnyTimes()
+			mutableState.EXPECT().ShouldGenerateVisibilityTasks().Return(tc.generateVisibilityTasks)
+			domainCache.EXPECT().GetDomainByID("domain-id").Return(cache.NewLocalDomainCacheEntryForTest(
+				&persistence.DomainInfo{ID: "domain-id"},
+				&persistence.DomainConfig{Retention: 1},
+				cluster.TestCurrentClusterName,
+			), nil)
+
+			switch {
+			case tc.wantClosedRecord && tc.generateVisibilityTasks:
+				mutableState.EXPECT().AddVisibilityTasks(&persistence.RecordWorkflowClosedTask{
+					WorkflowIdentifier: identifier,
+					TaskData:           persistence.TaskData{Version: 1},
+					TaskList:           "task-list",
+					TaskCategory:       persistence.HistoryTaskCategoryVisibility,
+				})
+			case tc.wantClosedRecord:
+				mutableState.EXPECT().AddTransferTasks(&persistence.RecordWorkflowClosedTask{
+					WorkflowIdentifier: identifier,
+					TaskData:           persistence.TaskData{Version: 1},
+					TaskList:           "task-list",
+				})
+			default:
+				mutableState.EXPECT().AddTransferTasks(&persistence.CloseExecutionTask{
+					WorkflowIdentifier: identifier,
+					TaskData:           persistence.TaskData{Version: 1},
+					TaskList:           "task-list",
+				})
+				mutableState.EXPECT().GetPendingSemaphoreInfos().Return(nil)
+			}
+			mutableState.EXPECT().AddTimerTasks(&persistence.DeleteHistoryEventTask{
+				WorkflowIdentifier: identifier,
+				TaskData:           persistence.TaskData{VisibilityTimestamp: tc.wantDeletion, Version: 1},
+				TaskList:           "task-list",
+			})
+
+			require.NoError(t, taskGenerator.GenerateWorkflowCloseTasks(tc.closeEvent, 0))
 		})
 	}
 }

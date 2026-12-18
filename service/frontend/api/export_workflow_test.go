@@ -195,7 +195,7 @@ func TestExportWorkflowExecution_FirstPage(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, execution, resp.Execution)
-			assert.Equal(t, int32(exportVersion), resp.Version)
+			assert.Equal(t, constants.ExportVersion, resp.Version)
 			require.Len(t, resp.HistoryBatches, len(tc.wantBatchIDs))
 			for i, blob := range resp.HistoryBatches {
 				assert.Equal(t, tc.wantBatchIDs[i], exportTestBatchIDs(t, blob))
@@ -251,7 +251,7 @@ func TestExportWorkflowExecution_RunningWorkflow(t *testing.T) {
 		[]*types.HistoryEvent{{ID: 11, EventType: types.EventTypeActivityTaskStarted.Ptr()}},
 	)
 
-	// these cases have no LastEventID in the request, so the export ends at the last event that isExportStopEvent
+	// these cases have no LastEventID in the request, so the export ends at the last event that IsExportStopEvent
 	// accepts and that ends its batch. wantLastEventID is that event.
 	// To find it, the server first does a tail read: it reads only the batches from PreviousStartedEventID, the
 	// started event of the last completed decision, to the end of the history, so a long history is not read in full.
@@ -508,7 +508,7 @@ func TestExportWorkflowExecution_NextPage(t *testing.T) {
 			token := exportContinuationToken{
 				BranchToken:      []byte("branch-token"),
 				MaxEventID:       maxEventID,
-				ShardID:          3,
+				ShardID:          common.WorkflowIDToHistoryShard(execution.WorkflowID, wh.config.NumHistoryShards),
 				Execution:        execution,
 				DomainID:         tc.domainID,
 				DomainName:       exportTestDomain,
@@ -517,6 +517,16 @@ func TestExportWorkflowExecution_NextPage(t *testing.T) {
 			}
 			nextPageToken, err := json.Marshal(token)
 			require.NoError(t, err)
+			// The branch token of the next page token is checked with the branches of the execution.
+			deps.mockHistoryClient.EXPECT().GetMutableState(gomock.Any(), &types.GetMutableStateRequest{
+				DomainUUID: exportTestDomainID,
+				Execution:  execution,
+			}).Return(&types.GetMutableStateResponse{
+				Execution: execution,
+				VersionHistories: &types.VersionHistories{
+					Histories: []*types.VersionHistory{{BranchToken: token.BranchToken}},
+				},
+			}, nil).AnyTimes()
 			if tc.invalid {
 				nextPageToken = []byte("not json")
 			}

@@ -1880,7 +1880,7 @@ const (
 	// FrontendCancelOutstandingPollsOnShutdown is whether frontend cancels the polls it sent to matching on shutdown, instead of waiting for them
 	// KeyName: frontend.cancelOutstandingPollsOnShutdown
 	// Value type: Bool
-	// Default value: false
+	// Default value: true
 	// Allowed filters: N/A
 	FrontendCancelOutstandingPollsOnShutdown
 	// SendRawWorkflowHistory is whether to enable raw history retrieving
@@ -2431,6 +2431,17 @@ const (
 	// Allowed filters: DomainName
 	EnableChildWorkflowStaleBranchReplacement
 
+	// EnableStandbyChildCompletionWait keeps the close task of a child pending on a standby cluster until the parent on
+	// this cluster has the completion of the child. If the domain fails over before the parent gets the completion, the
+	// task runs as active and sends the completion to the parent. Without it, the parent can miss the completion if the
+	// old active cluster did not record it, or if the recorded event is not on the current branch of the new active
+	// cluster.
+	// KeyName: history.enableStandbyChildCompletionWait
+	// Value type: Bool
+	// Default value: false
+	// Allowed filters: DomainName
+	EnableStandbyChildCompletionWait
+
 	// MatchingEnableClientAutoConfig enables auto config for domain and tasklist on client (worker) side
 	// KeyName: matching.enableClientAutoConfig
 	// Value type: Bool
@@ -2493,6 +2504,13 @@ const (
 	// Default value: false
 	// Allowed filters: ShardID
 	EnableVisibilityQueue
+	// EnableVisibilityTaskGeneration is to write visibility records with visibility queue tasks instead of transfer tasks.
+	// It takes effect only on shards where the visibility queue is enabled.
+	// KeyName: history.enableVisibilityTaskGeneration
+	// Value type: Bool
+	// Default value: false
+	// Allowed filters: DomainName
+	EnableVisibilityTaskGeneration
 	// EnableTimerQueueV2 is to enable timer queue v2
 	// KeyName: history.enableTimerQueueV2
 	// Value type: Bool
@@ -5099,7 +5117,7 @@ var BoolKeys = map[BoolKey]DynamicBool{
 	FrontendCancelOutstandingPollsOnShutdown: {
 		KeyName:      "frontend.cancelOutstandingPollsOnShutdown",
 		Description:  "FrontendCancelOutstandingPollsOnShutdown is whether frontend cancels the polls it sent to matching on shutdown, instead of waiting for them",
-		DefaultValue: false,
+		DefaultValue: true,
 	},
 	SendRawWorkflowHistory: {
 		KeyName:      "frontend.sendRawWorkflowHistory",
@@ -5546,6 +5564,12 @@ var BoolKeys = map[BoolKey]DynamicBool{
 		Description:  "EnableChildWorkflowStaleBranchReplacement lets a child start replace a run that was started by an initiated event of the parent that is not on the current branch of the parent: a running run is terminated, and after a closed run a new execution starts whatever the workflow ID reuse policy. It applies only when EnableExistingChildWorkflowRunHandling is also enabled",
 		DefaultValue: false,
 	},
+	EnableStandbyChildCompletionWait: {
+		KeyName:      "history.enableStandbyChildCompletionWait",
+		Filters:      []Filter{DomainName},
+		Description:  "EnableStandbyChildCompletionWait keeps the close task of a child pending on a standby cluster until the parent on this cluster has the completion of the child, so after a failover the task sends the completion to the parent",
+		DefaultValue: false,
+	},
 	MatchingEnableClientAutoConfig: {
 		KeyName:      "matching.enableClientAutoConfig",
 		Filters:      []Filter{DomainName, TaskListName, TaskType},
@@ -5603,6 +5627,12 @@ var BoolKeys = map[BoolKey]DynamicBool{
 		KeyName:      "history.enableVisibilityQueue",
 		Description:  "EnableVisibilityQueue is to enable the visibility queue, which processes visibility tasks separately from transfer tasks",
 		Filters:      []Filter{ShardID},
+		DefaultValue: false,
+	},
+	EnableVisibilityTaskGeneration: {
+		KeyName:      "history.enableVisibilityTaskGeneration",
+		Description:  "EnableVisibilityTaskGeneration is to write visibility records with visibility queue tasks instead of transfer tasks. It takes effect only on shards where the visibility queue is enabled.",
+		Filters:      []Filter{DomainName},
 		DefaultValue: false,
 	},
 	EnableTimerQueueV2: {

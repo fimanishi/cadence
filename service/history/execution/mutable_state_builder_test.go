@@ -3461,6 +3461,7 @@ func TestAddUpsertWorkflowSearchAttributesEvent(t *testing.T) {
 
 			shardContext := shard.NewMockContext(ctrl)
 			shardContext.EXPECT().GetLogger().Return(testlogger.New(t)).AnyTimes()
+			shardContext.EXPECT().GetShardID().Return(0).AnyTimes()
 			mockCache := events.NewMockCache(ctrl)
 			mockDomainCache := cache.NewMockDomainCache(ctrl)
 
@@ -3543,6 +3544,7 @@ func TestCloseTransactionAsMutation(t *testing.T) {
 					persistence.HistoryTaskCategoryTransfer:    nil,
 					persistence.HistoryTaskCategoryTimer:       nil,
 					persistence.HistoryTaskCategoryReplication: nil,
+					persistence.HistoryTaskCategoryVisibility:  nil,
 				},
 				UpsertActivityInfos:       []*persistence.ActivityInfo{},
 				DeleteActivityInfos:       []int64{},
@@ -3712,8 +3714,9 @@ func TestCloseTransactionAsMutation(t *testing.T) {
 					LastFirstEventID:     1,
 				},
 				TasksByCategory: map[persistence.HistoryTaskCategory][]persistence.Task{
-					persistence.HistoryTaskCategoryTransfer: nil,
-					persistence.HistoryTaskCategoryTimer:    nil,
+					persistence.HistoryTaskCategoryTransfer:   nil,
+					persistence.HistoryTaskCategoryTimer:      nil,
+					persistence.HistoryTaskCategoryVisibility: nil,
 					persistence.HistoryTaskCategoryReplication: []persistence.Task{
 						&persistence.HistoryReplicationTask{
 							WorkflowIdentifier: persistence.WorkflowIdentifier{
@@ -4269,6 +4272,8 @@ func createMSBWithMocks(mockCache *events.MockCache, shardContext *shardCtx.Mock
 		HostName:                              "test-host",
 		EnableReplicationTaskGeneration:       func(string, string) bool { return true },
 		MaximumBufferedEventsBatch:            func(...dynamicproperties.FilterOption) int { return 100 },
+		EnableVisibilityQueue:                 func(int) bool { return false },
+		EnableVisibilityTaskGeneration:        dynamicproperties.GetBoolPropertyFnFilteredByDomain(false),
 	}).Times(1)
 	shardContext.EXPECT().GetTimeSource().Return(clock.NewMockedTimeSource())
 	shardContext.EXPECT().GetMetricsClient().Return(metrics.NewNoopMetricsClient())
@@ -4646,6 +4651,236 @@ func TestStartTransaction(t *testing.T) {
 				// Verify current version was set to expected version
 				assert.Equal(t, tc.expectedVersion, msBuilder.GetCurrentVersion())
 			}
+		})
+	}
+}
+
+func TestShouldGenerateVisibilityTasks(t *testing.T) {
+	tests := map[string]struct {
+		visibilityQueueEnabled bool
+		taskGenerationEnabled  bool
+		want                   bool
+	}{
+		"both enabled": {
+			visibilityQueueEnabled: true,
+			taskGenerationEnabled:  true,
+			want:                   true,
+		},
+		"visibility queue disabled on the shard": {
+			taskGenerationEnabled: true,
+		},
+		"task generation disabled for the domain": {
+			visibilityQueueEnabled: true,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			shardContext := shard.NewMockContext(ctrl)
+			shardContext.EXPECT().GetShardID().Return(7).AnyTimes()
+			msb := &mutableStateBuilder{
+				shard:       shardContext,
+				domainEntry: constants.TestGlobalDomainEntry,
+				config: &config.Config{
+					EnableVisibilityQueue: func(shardID int) bool {
+						assert.Equal(t, 7, shardID)
+						return tc.visibilityQueueEnabled
+					},
+					EnableVisibilityTaskGeneration: func(domainName string) bool {
+						assert.Equal(t, constants.TestDomainName, domainName)
+						return tc.taskGenerationEnabled
+					},
+				},
+			}
+			assert.Equal(t, tc.want, msb.ShouldGenerateVisibilityTasks())
+		})
+	}
+}
+
+func TestVisibilityTasks(t *testing.T) {
+	msb := &mutableStateBuilder{}
+	task := &persistence.RecordWorkflowStartedTask{TaskCategory: persistence.HistoryTaskCategoryVisibility}
+	msb.AddVisibilityTasks(task)
+	assert.Equal(t, []persistence.Task{task}, msb.GetVisibilityTasks())
+	msb.DeleteVisibilityTasks()
+	assert.Empty(t, msb.GetVisibilityTasks())
+}
+
+func TestWorkflowPreparingEndedToReplicationTask(t *testing.T) {
+	tests := map[string]struct {
+		domainEntry       *cache.DomainCacheEntry
+		added             bool
+		transactionPolicy TransactionPolicy
+		wantTask          bool
+		wantErr           bool
+	}{
+		"Valid: added task in an active transaction of a global domain gives the task": {
+			domainEntry:       constants.TestGlobalDomainEntry,
+			added:             true,
+			transactionPolicy: TransactionPolicyActive,
+			wantTask:          true,
+		},
+		"Valid: transaction without the added task gives no task": {
+			domainEntry:       constants.TestGlobalDomainEntry,
+			transactionPolicy: TransactionPolicyActive,
+		},
+		"Valid: added task in a local domain gives no task": {
+			domainEntry:       constants.TestLocalDomainEntry,
+			added:             true,
+			transactionPolicy: TransactionPolicyActive,
+		},
+		"Invalid: added task in a passive transaction": {
+			domainEntry:       constants.TestGlobalDomainEntry,
+			added:             true,
+			transactionPolicy: TransactionPolicyPassive,
+			wantErr:           true,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			shardContext := shardCtx.NewMockContext(ctrl)
+			shardContext.EXPECT().GetConfig().Return(&config.Config{
+				EnableReplicationTaskGeneration: func(string, string) bool { return true },
+			}).AnyTimes()
+			msb := &mutableStateBuilder{
+				shard:            shardContext,
+				logger:           log.NewNoop(),
+				domainEntry:      tc.domainEntry,
+				executionInfo:    &persistence.WorkflowExecutionInfo{DomainID: "domain-id", WorkflowID: "workflow-id", RunID: "run-id"},
+				versionHistories: persistence.NewVersionHistories(&persistence.VersionHistory{}),
+				currentVersion:   12,
+			}
+			if tc.added {
+				msb.AddWorkflowPreparingEndedReplicationTask()
+			}
+
+			tasks, err := msb.workflowPreparingEndedToReplicationTask(tc.transactionPolicy)
+			if tc.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			if !tc.wantTask {
+				assert.Empty(t, tasks)
+				return
+			}
+			assert.Equal(t, []persistence.Task{
+				&persistence.WorkflowPreparingEndedTask{
+					WorkflowIdentifier: persistence.WorkflowIdentifier{DomainID: "domain-id", WorkflowID: "workflow-id", RunID: "run-id"},
+					TaskData:           persistence.TaskData{Version: 12},
+				},
+			}, tasks)
+		})
+	}
+}
+
+func TestCleanupTransaction_ClearsWorkflowPreparingEndedReplicationTask(t *testing.T) {
+	msb := &mutableStateBuilder{executionInfo: &persistence.WorkflowExecutionInfo{}}
+	msb.AddWorkflowPreparingEndedReplicationTask()
+
+	require.NoError(t, msb.cleanupTransaction())
+	assert.False(t, msb.workflowPreparingEndedReplicationTask)
+}
+
+func TestCloseTransactionFilterImportTasks(t *testing.T) {
+	recordStarted := &persistence.RecordWorkflowStartedTask{}
+	upsert := &persistence.UpsertWorkflowSearchAttributesTask{}
+	decision := &persistence.DecisionTask{}
+	activity := &persistence.ActivityTask{}
+	closeExecution := &persistence.CloseExecutionTask{}
+	workflowTimeout := &persistence.WorkflowTimeoutTask{}
+	userTimer := &persistence.UserTimerTask{}
+	visibilityStarted := &persistence.RecordWorkflowStartedTask{TaskCategory: persistence.HistoryTaskCategoryVisibility}
+	visibilityUpsert := &persistence.UpsertWorkflowSearchAttributesTask{TaskCategory: persistence.HistoryTaskCategoryVisibility}
+	visibilityClosed := &persistence.RecordWorkflowClosedTask{TaskCategory: persistence.HistoryTaskCategoryVisibility}
+
+	tests := map[string]struct {
+		importInProgress    bool
+		wantTransferTasks   []persistence.Task
+		wantTimerTasks      []persistence.Task
+		wantVisibilityTasks []persistence.Task
+	}{
+		"Valid: import in progress keeps only the started and search attribute visibility tasks": {
+			importInProgress:    true,
+			wantTransferTasks:   []persistence.Task{recordStarted, upsert},
+			wantVisibilityTasks: []persistence.Task{visibilityStarted, visibilityUpsert},
+		},
+		"Valid: run that is not an import in progress keeps all the tasks": {
+			wantTransferTasks:   []persistence.Task{recordStarted, decision, upsert, activity, closeExecution},
+			wantTimerTasks:      []persistence.Task{workflowTimeout, userTimer},
+			wantVisibilityTasks: []persistence.Task{visibilityStarted, visibilityUpsert, visibilityClosed},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			msb := &mutableStateBuilder{
+				executionInfo:         &persistence.WorkflowExecutionInfo{ImportInProgress: tc.importInProgress},
+				insertTransferTasks:   []persistence.Task{recordStarted, decision, upsert, activity, closeExecution},
+				insertTimerTasks:      []persistence.Task{workflowTimeout, userTimer},
+				insertVisibilityTasks: []persistence.Task{visibilityStarted, visibilityUpsert, visibilityClosed},
+			}
+
+			msb.closeTransactionFilterImportTasks()
+			assert.Equal(t, tc.wantTransferTasks, msb.insertTransferTasks)
+			assert.Equal(t, tc.wantTimerTasks, msb.insertTimerTasks)
+			assert.Equal(t, tc.wantVisibilityTasks, msb.insertVisibilityTasks)
+		})
+	}
+}
+
+func TestUpdateWithLastWriteEvent(t *testing.T) {
+	tests := map[string]struct {
+		importInProgress bool
+		policy           TransactionPolicy
+		lastEvent        *types.HistoryEvent
+		wantItems        []*persistence.VersionHistoryItem
+		wantErr          bool
+	}{
+		"active write adds the last event to the version history": {
+			policy:    TransactionPolicyActive,
+			lastEvent: &types.HistoryEvent{ID: 3, Version: 1, TaskID: 10},
+			wantItems: []*persistence.VersionHistoryItem{persistence.NewVersionHistoryItem(3, 1)},
+		},
+		"active write of an event that the version history has fails": {
+			policy:    TransactionPolicyActive,
+			lastEvent: &types.HistoryEvent{ID: 2, Version: 1, TaskID: 10},
+			wantErr:   true,
+		},
+		"import in progress keeps the version history of the state builder": {
+			importInProgress: true,
+			policy:           TransactionPolicyActive,
+			lastEvent:        &types.HistoryEvent{ID: 2, Version: 1, TaskID: 10},
+			wantItems:        []*persistence.VersionHistoryItem{persistence.NewVersionHistoryItem(2, 1)},
+		},
+		"passive write keeps the version history of the state builder": {
+			policy:    TransactionPolicyPassive,
+			lastEvent: &types.HistoryEvent{ID: 2, Version: 1, TaskID: 10},
+			wantItems: []*persistence.VersionHistoryItem{persistence.NewVersionHistoryItem(2, 1)},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			versionHistory := persistence.NewVersionHistory([]byte("branch-token"), []*persistence.VersionHistoryItem{
+				persistence.NewVersionHistoryItem(2, 1),
+			})
+			msb := &mutableStateBuilder{
+				executionInfo:    &persistence.WorkflowExecutionInfo{ImportInProgress: tc.importInProgress},
+				versionHistories: persistence.NewVersionHistories(versionHistory),
+			}
+
+			err := msb.updateWithLastWriteEvent(tc.lastEvent, tc.policy)
+			if tc.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			current, err := msb.versionHistories.GetCurrentVersionHistory()
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantItems, current.Items)
 		})
 	}
 }

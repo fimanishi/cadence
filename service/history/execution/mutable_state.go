@@ -237,10 +237,17 @@ type (
 
 		AddTransferTasks(transferTasks ...persistence.Task)
 		AddTimerTasks(timerTasks ...persistence.Task)
+		AddVisibilityTasks(visibilityTasks ...persistence.Task)
+		AddWorkflowPreparingEndedReplicationTask()
 		GetTransferTasks() []persistence.Task
 		GetTimerTasks() []persistence.Task
+		GetVisibilityTasks() []persistence.Task
 		DeleteTransferTasks()
 		DeleteTimerTasks()
+		DeleteVisibilityTasks()
+		// ShouldGenerateVisibilityTasks returns whether visibility records are written by visibility queue tasks
+		// instead of transfer tasks
+		ShouldGenerateVisibilityTasks() bool
 
 		SetUpdateCondition(int64)
 		GetUpdateCondition() int64

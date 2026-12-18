@@ -29,16 +29,20 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/uber-go/tally"
 	"go.uber.org/mock/gomock"
 
+	"github.com/uber/cadence/common/cache"
 	"github.com/uber/cadence/common/clock"
 	"github.com/uber/cadence/common/dynamicconfig/dynamicproperties"
 	"github.com/uber/cadence/common/log/testlogger"
 	"github.com/uber/cadence/common/metrics"
 	"github.com/uber/cadence/common/persistence"
+	hcommon "github.com/uber/cadence/service/history/common"
 	"github.com/uber/cadence/service/history/config"
+	"github.com/uber/cadence/service/history/engine"
 	"github.com/uber/cadence/service/history/shard"
 )
 
@@ -871,13 +875,12 @@ func TestCachedQueueReader_GetTask(t *testing.T) {
 			},
 		},
 		{
-			// lastRangeID=-1, shard returns 0: 0 == -1+1 → same-host reacquisition, no fallback.
-			// Cache bounds are empty (MinimumHistoryTaskKey) → cache miss → base.GetTask.
-			// Absence of queue.Clear() expectation proves no cache clear occurred.
-			name:        "rangeID changed by 1: same-host reacquisition, no fallback",
+			// lastRangeID=-1, shard returns 0. The range is covered, but a renew after a write
+			// with an unknown result can leave a stale window, so the cache is cleared (#8890).
+			name:        "rangeID changed by 1: clears cache and falls back to base",
 			mode:        "enabled",
 			lastRangeID: -1,
-			lower:       persistence.MinimumHistoryTaskKey, upper: persistence.MinimumHistoryTaskKey,
+			lower:       lower, upper: upper,
 			req: &GetTaskRequest{
 				Progress:  newProgress(lower, upper),
 				Predicate: NewUniversalPredicate(),
@@ -885,6 +888,7 @@ func TestCachedQueueReader_GetTask(t *testing.T) {
 			},
 			setupMocks: func(base *MockQueueReader, queue *MockInMemQueue, _ *shard.MockContext) {
 				queue.EXPECT().Len().Return(0).AnyTimes()
+				queue.EXPECT().Clear()
 				base.EXPECT().GetTask(gomock.Any(), gomock.Any()).Return(&GetTaskResponse{
 					Progress: newProgress(lower, upper),
 				}, nil)
@@ -1680,9 +1684,9 @@ func TestCachedQueueReader_LookAHead(t *testing.T) {
 			},
 		},
 		{
-			// lastRangeID=-1, shard returns 0: 0 == -1+1 → same-host reacquisition, no fallback.
-			// Absence of queue.Clear() expectation proves no cache clear occurred.
-			name:        "rangeID changed by 1: same-host reacquisition, no fallback",
+			// lastRangeID=-1, shard returns 0. The key is covered, but a renew after a write
+			// with an unknown result can leave a stale window, so the cache is cleared (#8890).
+			name:        "rangeID changed by 1: clears cache and falls back to base",
 			mode:        "enabled",
 			lastRangeID: -1,
 			initLower:   lower,
@@ -1690,7 +1694,10 @@ func TestCachedQueueReader_LookAHead(t *testing.T) {
 			minKey:      lower,
 			setupMocks: func(base *MockQueueReader, queue *MockInMemQueue, _ *shard.MockContext) {
 				queue.EXPECT().Len().Return(0).AnyTimes()
-				queue.EXPECT().LookAHead(lower).Return(nil)
+				queue.EXPECT().Clear()
+				base.EXPECT().LookAHead(gomock.Any(), gomock.Any()).Return(&LookAHeadResponse{
+					LookAheadMaxTime: upper.GetScheduledTime(),
+				}, nil)
 			},
 			wantResp: &LookAHeadResponse{
 				LookAheadMaxTime: upper.GetScheduledTime(),
@@ -1755,6 +1762,7 @@ func TestCachedQueueReader_Prefetch(t *testing.T) {
 		wantErr               bool
 		wantLower             persistence.HistoryTaskKey
 		wantUpper             persistence.HistoryTaskKey
+		wantUncovered         []persistence.Task
 		wantOutcomeMetricName string
 		wantLatencyMetric     bool
 	}{
@@ -1974,6 +1982,138 @@ func TestCachedQueueReader_Prefetch(t *testing.T) {
 			wantUpper:         someUpper,
 			wantLatencyMetric: true, // fetch ran (DB round-trip) before the mode-switch discard, so latency is recorded
 		},
+		{
+			// The race behind #8866: the prefetch starts on an empty cache, a persistence error clears
+			// the cache mid-fetch, and a freshly persisted task is injected and dropped. The stale
+			// result must not be installed, or the cache would claim to cover the dropped task.
+			name:      "clear and inject during fetch on empty cache: discards stale result, task not covered",
+			initLower: persistence.MinimumHistoryTaskKey,
+			initUpper: persistence.MinimumHistoryTaskKey,
+			setupMocks: func(base *MockQueueReader, queue *MockInMemQueue, r *cachedScheduledQueueReader) {
+				queue.EXPECT().Len().Return(0).AnyTimes()
+				queue.EXPECT().Clear()
+				base.EXPECT().GetTask(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, _ *GetTaskRequest) (*GetTaskResponse, error) {
+						r.Clear()
+						r.Inject([]persistence.Task{t1})
+						// Data read before t1 was persisted.
+						return &GetTaskResponse{
+							Tasks:    nil,
+							Progress: &GetTaskProgress{NextTaskKey: maxKey},
+						}, nil
+					},
+				)
+			},
+			wantErr:               true,
+			wantLower:             persistence.MinimumHistoryTaskKey,
+			wantUpper:             persistence.MinimumHistoryTaskKey,
+			wantUncovered:         []persistence.Task{t1},
+			wantOutcomeMetricName: "cached_queue_prefetch_gap_detected",
+			wantLatencyMetric:     true,
+		},
+		{
+			name:      "clear during fetch on empty cache: discards stale result",
+			initLower: persistence.MinimumHistoryTaskKey,
+			initUpper: persistence.MinimumHistoryTaskKey,
+			setupMocks: func(base *MockQueueReader, queue *MockInMemQueue, r *cachedScheduledQueueReader) {
+				queue.EXPECT().Len().Return(0).AnyTimes()
+				queue.EXPECT().Clear()
+				base.EXPECT().GetTask(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, _ *GetTaskRequest) (*GetTaskResponse, error) {
+						r.Clear()
+						return &GetTaskResponse{
+							Tasks:    nil,
+							Progress: &GetTaskProgress{NextTaskKey: maxKey},
+						}, nil
+					},
+				)
+			},
+			wantErr:               true,
+			wantLower:             persistence.MinimumHistoryTaskKey,
+			wantUpper:             persistence.MinimumHistoryTaskKey,
+			wantOutcomeMetricName: "cached_queue_prefetch_gap_detected",
+			wantLatencyMetric:     true,
+		},
+		{
+			name:      "clear during fetch on non-empty cache: discards stale result",
+			initLower: someLower,
+			initUpper: someUpper,
+			setupMocks: func(base *MockQueueReader, queue *MockInMemQueue, r *cachedScheduledQueueReader) {
+				queue.EXPECT().Len().Return(0).AnyTimes()
+				queue.EXPECT().Clear()
+				base.EXPECT().GetTask(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, _ *GetTaskRequest) (*GetTaskResponse, error) {
+						r.Clear()
+						return &GetTaskResponse{
+							Tasks:    nil,
+							Progress: &GetTaskProgress{NextTaskKey: maxKey},
+						}, nil
+					},
+				)
+			},
+			wantErr:               true,
+			wantLower:             persistence.MinimumHistoryTaskKey,
+			wantUpper:             persistence.MinimumHistoryTaskKey,
+			wantOutcomeMetricName: "cached_queue_prefetch_gap_detected",
+			wantLatencyMetric:     true,
+		},
+		{
+			name:      "clear cancels the in-flight fetch: discarded, not counted as failure",
+			initLower: persistence.MinimumHistoryTaskKey,
+			initUpper: persistence.MinimumHistoryTaskKey,
+			setupMocks: func(base *MockQueueReader, queue *MockInMemQueue, r *cachedScheduledQueueReader) {
+				queue.EXPECT().Len().Return(0).AnyTimes()
+				queue.EXPECT().Clear()
+				base.EXPECT().GetTask(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(ctx context.Context, _ *GetTaskRequest) (*GetTaskResponse, error) {
+						r.Clear()
+						assert.ErrorIs(t, ctx.Err(), context.Canceled, "Clear must cancel the in-flight fetch")
+						return nil, context.Canceled
+					},
+				)
+			},
+			wantErr:               true,
+			wantLower:             persistence.MinimumHistoryTaskKey,
+			wantUpper:             persistence.MinimumHistoryTaskKey,
+			wantOutcomeMetricName: "cached_queue_prefetch_gap_detected",
+			wantLatencyMetric:     true,
+		},
+		{
+			name:      "mode switched to disabled and cache cleared during fetch: discarded, not counted",
+			initLower: someLower,
+			initUpper: someUpper,
+			setupMocks: func(base *MockQueueReader, queue *MockInMemQueue, r *cachedScheduledQueueReader) {
+				queue.EXPECT().Len().Return(0).AnyTimes()
+				queue.EXPECT().Clear()
+				base.EXPECT().GetTask(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, _ *GetTaskRequest) (*GetTaskResponse, error) {
+						r.options.Mode = dynamicproperties.GetStringPropertyFnFilteredByShardID("disabled")
+						r.Clear()
+						return nil, context.Canceled
+					},
+				)
+			},
+			wantLower:         persistence.MinimumHistoryTaskKey,
+			wantUpper:         persistence.MinimumHistoryTaskKey,
+			wantLatencyMetric: true,
+		},
+		{
+			name:      "stop during fetch: returns quietly, bounds unchanged",
+			initLower: someLower,
+			initUpper: someUpper,
+			setupMocks: func(base *MockQueueReader, queue *MockInMemQueue, r *cachedScheduledQueueReader) {
+				queue.EXPECT().Len().Return(0).AnyTimes()
+				base.EXPECT().GetTask(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, _ *GetTaskRequest) (*GetTaskResponse, error) {
+						r.cancel()
+						return nil, context.Canceled
+					},
+				)
+			},
+			wantLower:         someLower,
+			wantUpper:         someUpper,
+			wantLatencyMetric: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -2001,6 +2141,9 @@ func TestCachedQueueReader_Prefetch(t *testing.T) {
 			gotLower := r.inclusiveLowerBound
 			gotUpper := r.exclusiveUpperBound
 			gotBufferLen := len(r.pendingInjectBuffer)
+			for _, task := range tc.wantUncovered {
+				assert.False(t, r.isTaskCovered(task.GetTaskKey()), "task %v must not be served from cache", task.GetTaskKey())
+			}
 			r.mu.RUnlock()
 
 			if tc.wantErr {
@@ -2251,6 +2394,115 @@ func TestCachedQueueReader_IsToBufferTask(t *testing.T) {
 			r.prefetchTargetUpper = tc.prefetchTargetUpper
 
 			assert.Equal(t, tc.want, r.isToBufferTask(tc.key))
+		})
+	}
+}
+
+// TestCachedScheduledQueueReader_WriteTimeoutThenRangeIDRenew runs issue #8890 through the shard write
+// path with a real shard context, task notifier, cached queue and cached timer reader. A write that
+// creates a timer task times out, and a prefetch reads the DB during the range ID renew, before the
+// write lands. After the renew, GetTask must return the timer task.
+func TestCachedScheduledQueueReader_WriteTimeoutThenRangeIDRenew(t *testing.T) {
+	const domainID = "test-domain-id"
+	type tasksByCategory = map[persistence.HistoryTaskCategory][]persistence.Task
+
+	tests := []struct {
+		// name is also the ExecutionManager method that the shard write calls.
+		name  string
+		write func(s shard.Context, info *persistence.WorkflowExecutionInfo, tasks tasksByCategory) error
+	}{
+		{
+			name: "CreateWorkflowExecution",
+			write: func(s shard.Context, info *persistence.WorkflowExecutionInfo, tasks tasksByCategory) error {
+				_, err := s.CreateWorkflowExecution(context.Background(), &persistence.CreateWorkflowExecutionRequest{
+					NewWorkflowSnapshot: persistence.WorkflowSnapshot{ExecutionInfo: info, TasksByCategory: tasks},
+				})
+				return err
+			},
+		},
+		{
+			name: "UpdateWorkflowExecution",
+			write: func(s shard.Context, info *persistence.WorkflowExecutionInfo, tasks tasksByCategory) error {
+				_, err := s.UpdateWorkflowExecution(context.Background(), &persistence.UpdateWorkflowExecutionRequest{
+					UpdateWorkflowMutation: persistence.WorkflowMutation{ExecutionInfo: info, TasksByCategory: tasks},
+				})
+				return err
+			},
+		},
+		{
+			name: "ConflictResolveWorkflowExecution",
+			write: func(s shard.Context, info *persistence.WorkflowExecutionInfo, tasks tasksByCategory) error {
+				_, err := s.ConflictResolveWorkflowExecution(context.Background(), &persistence.ConflictResolveWorkflowExecutionRequest{
+					ResetWorkflowSnapshot: persistence.WorkflowSnapshot{ExecutionInfo: info, TasksByCategory: tasks},
+				})
+				return err
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			s := shard.NewTestContext(t, ctrl, &persistence.ShardInfo{ShardID: 10, RangeID: 1}, config.NewForTest())
+			clusterName := s.GetClusterMetadata().GetCurrentClusterName()
+			s.Resource.DomainCache.EXPECT().GetDomainByID(domainID).Return(cache.NewLocalDomainCacheEntryForTest(
+				&persistence.DomainInfo{ID: domainID}, &persistence.DomainConfig{}, clusterName,
+			), nil)
+
+			base := NewMockQueueReader(ctrl)
+			opts := testOptions()
+			r := newCachedScheduledQueueReaderWithOptions(base, newInMemQueue(), s, s.GetTimeSource(), testlogger.New(t),
+				metrics.NoopScope, opts.cachedQueueReaderOptions, opts.scheduledCacheQueueReaderOptions)
+			cq := &cachedQueue{
+				Queue:  newMinimalInnerQueue(persistence.HistoryTaskCategoryTimer, &queueBase{metricsScope: metrics.NoopScope}),
+				reader: r,
+			}
+			mockEngine := engine.NewMockEngine(ctrl)
+			mockEngine.EXPECT().NotifyNewTimerTasks(gomock.Any()).Do(func(info *hcommon.NotifyTaskInfo) {
+				cq.NotifyNewTask(clusterName, info)
+			})
+			s.SetEngine(mockEngine)
+
+			now := s.GetTimeSource().Now()
+			timerTask := &persistence.UserTimerTask{TaskData: persistence.TaskData{VisibilityTimestamp: now.Add(10 * time.Second)}}
+
+			// The DB has the timer task only after the write lands.
+			landed := false
+			base.EXPECT().GetTask(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, req *GetTaskRequest) (*GetTaskResponse, error) {
+					end := req.Progress.Range.ExclusiveMaxTaskKey
+					resp := &GetTaskResponse{Progress: newProgress(end, end)}
+					if landed {
+						resp.Tasks = []persistence.Task{timerTask}
+					}
+					return resp, nil
+				}).AnyTimes()
+
+			require.NoError(t, r.prefetch())
+			require.False(t, r.IsEmpty())
+
+			// The write times out and clears the cache. During the renew, a prefetch reads the DB before the write lands.
+			writeErr := &persistence.TimeoutError{Msg: "write timed out"}
+			s.Resource.ExecutionMgr.On(tc.name, mock.Anything, mock.Anything).Return(nil, writeErr).Once()
+			s.Resource.ShardMgr.On("UpdateShard", mock.Anything, mock.Anything).Run(func(mock.Arguments) {
+				require.True(t, r.IsEmpty(), "the write timeout must clear the cache")
+				require.NoError(t, r.prefetch())
+				landed = true
+			}).Return(nil).Once()
+
+			err := tc.write(s, &persistence.WorkflowExecutionInfo{DomainID: domainID}, tasksByCategory{
+				persistence.HistoryTaskCategoryTimer: {timerTask},
+			})
+			require.Equal(t, writeErr, err)
+			require.Equal(t, int64(2), s.GetRangeID())
+
+			resp, err := r.GetTask(context.Background(), &GetTaskRequest{
+				Progress:  newProgress(newTimeKey(now), newTimeKey(now.Add(time.Minute))),
+				Predicate: NewUniversalPredicate(),
+				PageSize:  10,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, []persistence.Task{timerTask}, resp.Tasks)
 		})
 	}
 }
